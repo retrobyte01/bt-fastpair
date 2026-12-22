@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "dih.bt-fastpair",
+  "name": "Bluetooth Fast Pair (Beta)",
+  "version": "0.1.0-beta",
+  "author": "dih",
+  "description": "Beta prototype: Android-style Bluetooth LE Fast Pair popup sheet and audio-device quick manager (honest feedback welcome)",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "BT Fast Pair (Beta)",
+    "description": "Beta prototype: Android-style Bluetooth LE audio popup sheet and quick manager",
+    "category": "Network",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
