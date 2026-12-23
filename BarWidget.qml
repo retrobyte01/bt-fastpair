@@ -28,6 +28,9 @@ BarWidget {
   property bool sheetDemo: false
   property bool sheetHovered: false
   property bool autoPopupEnabled: true
+  property int sheetGeneration: 0
+  property real sheetOpenedAt: 0
+  readonly property int sheetClickGuardMs: 250
   property var sheetDevice: ({
     address: "",
     name: "",
@@ -118,6 +121,7 @@ BarWidget {
     if (sheetDevice && sheetDevice.address && !sheetDevice.connected && !sheetDemo) {
       markNearbyCooldown(sheetDevice.address)
     }
+    sheetGeneration += 1
     sheetOpen = false
     sheetDemo = false
     sheetAutoHideTimer.stop()
@@ -148,6 +152,7 @@ BarWidget {
       declinedMap = next
       declinedFile.setText(Model.serializeDeclinedMap(declinedMap))
     }
+    sheetGeneration += 1
     sheetOpen = false
     sheetDemo = false
     sheetAutoHideTimer.stop()
@@ -257,12 +262,74 @@ BarWidget {
     autoScanBurstActive = false
   }
 
-  function showFastPairSheet(row, demo) {
+  function snapshotRow(row) {
+    if (!row) return null
+    return {
+      address: String(row.address || ""),
+      name: String(row.name || ""),
+      icon: String(row.icon || ""),
+      glyph: String(row.glyph || "󱡏"),
+      kind: String(row.kind || "earbuds"),
+      connected: !!row.connected,
+      paired: !!row.paired,
+      pairing: !!row.pairing,
+      state: row.state !== undefined ? Number(row.state) : -1,
+      batteryAvailable: !!row.batteryAvailable,
+      battery: row.battery !== undefined ? Number(row.battery) : 0
+    }
+  }
+
+  function showFastPairSheet(row, demo, allowReplace) {
+    // Never allow background events to swap out an already-open sheet's target.
+    if (sheetOpen && !allowReplace) return false
+    var snap = snapshotRow(row)
+    if (!snap) return false
+    sheetGeneration += 1
+    sheetOpenedAt = Date.now()
     sheetDemo = !!demo
-    sheetDevice = row
+    sheetDevice = snap
     sheetProgress = 1.0
     sheetOpen = true
     restartSheetTimer()
+    return true
+  }
+
+  function currentSheetTarget() {
+    if (!sheetOpen || !sheetDevice) return null
+    return {
+      generation: sheetGeneration,
+      demo: sheetDemo,
+      address: String(sheetDevice.address || ""),
+      connected: !!sheetDevice.connected,
+      paired: !!sheetDevice.paired
+    }
+  }
+
+  function isSheetClickAllowed(target) {
+    if (!sheetOpen || !target) return false
+    if (target.generation !== sheetGeneration) return false
+    if ((Date.now() - sheetOpenedAt) < sheetClickGuardMs) return false
+    return true
+  }
+
+  function handleSheetPrimaryAction() {
+    var target = currentSheetTarget()
+    if (!isSheetClickAllowed(target)) return
+    if (target.address && !target.demo) {
+      if (target.connected) disconnectAddress(target.address)
+      else connectAddress(target.address, target.paired)
+    }
+    dismissSheet()
+  }
+
+  function handleSheetSecondaryAction() {
+    var target = currentSheetTarget()
+    if (!isSheetClickAllowed(target)) return
+    if (!target.connected && !target.paired && !target.demo && target.address) {
+      declineAddress(target.address)
+    } else {
+      dismissSheet()
+    }
   }
 
   function previewSheet() {
@@ -277,7 +344,7 @@ BarWidget {
         paired: heroRow.paired,
         batteryAvailable: true,
         battery: heroRow.batteryAvailable ? heroRow.battery : 0.84
-      }, !heroRow.batteryAvailable)
+      }, !heroRow.batteryAvailable, true)
     } else {
       showFastPairSheet({
         address: "",
@@ -288,7 +355,7 @@ BarWidget {
         paired: true,
         batteryAvailable: true,
         battery: 0.84
-      }, true)
+      }, true, true)
     }
   }
 
@@ -324,21 +391,23 @@ BarWidget {
       initialized = true
       return
     }
-    // Keep live battery/state synced while sheet is open for a real device.
+    // Keep live battery/state synced ONLY for the exact same open device address.
     if (sheetOpen && !sheetDemo && sheetDevice && sheetDevice.address) {
       var updated = null
+      var openAddr = String(sheetDevice.address).toLowerCase()
       for (var j = 0; j < connectedRows.length; j++) {
-        if (connectedRows[j].address.toLowerCase() === sheetDevice.address.toLowerCase()) {
+        if (String(connectedRows[j].address || "").toLowerCase() === openAddr) {
           updated = connectedRows[j]
           break
         }
       }
       if (updated) {
-        sheetDevice = updated
+        sheetDevice = snapshotRow(updated)
       }
     }
-    if (autoPopupEnabled && newlyConnected) {
-      showFastPairSheet(newlyConnected, false)
+    // Never replace an already-open sheet with a different device from a background event.
+    if (autoPopupEnabled && newlyConnected && !sheetOpen) {
+      showFastPairSheet(newlyConnected, false, false)
     }
   }
 
@@ -355,16 +424,17 @@ BarWidget {
       return
     }
     if (!autoPopupEnabled || !btEnabled || !btDiscovering) return
-    // Never interrupt an active connected-device sheet with a nearby discovery popup.
-    if (sheetOpen && sheetDevice && sheetDevice.connected) return
+    // Never interrupt or replace any already-open sheet during background discovery.
+    if (sheetOpen) return
 
     for (var j = 0; j < nearbyRows.length; j++) {
       var row = nearbyRows[j]
       if (!row || !row.address) continue
       if (declinedMap[String(row.address).toLowerCase()]) continue
       if (isNearbyOnCooldown(row.address)) continue
-      markNearbyCooldown(row.address)
-      showFastPairSheet(row, false)
+      if (showFastPairSheet(row, false, false)) {
+        markNearbyCooldown(row.address)
+      }
       return
     }
   }
@@ -380,13 +450,13 @@ BarWidget {
       paired: false,
       batteryAvailable: false,
       battery: 0
-    }, true)
+    }, true, true)
   }
 
   function handleBluezSignalLine(line) {
     if (!autoPopupEnabled || !btEnabled || !btDiscovering || externalAudioConnected) return
-    // Never interrupt an active connected-device sheet.
-    if (sheetOpen && sheetDevice && sheetDevice.connected) return
+    // Never interrupt or replace any already-open sheet from background D-Bus events.
+    if (sheetOpen) return
     var addr = Model.parseBluezSignalAddress(line)
     if (!addr) return
     if (declinedMap[addr]) return
@@ -396,8 +466,9 @@ BarWidget {
     for (var i = 0; i < pairedRows.length; i++) {
       var p = pairedRows[i]
       if (p && String(p.address || "").toLowerCase() === addr) {
-        markNearbyCooldown(addr)
-        showFastPairSheet(p, false)
+        if (showFastPairSheet(p, false, false)) {
+          markNearbyCooldown(addr)
+        }
         return
       }
     }
@@ -405,8 +476,9 @@ BarWidget {
     for (var j = 0; j < nearbyRows.length; j++) {
       var n = nearbyRows[j]
       if (n && String(n.address || "").toLowerCase() === addr) {
-        markNearbyCooldown(addr)
-        showFastPairSheet(n, false)
+        if (showFastPairSheet(n, false, false)) {
+          markNearbyCooldown(addr)
+        }
         return
       }
     }
@@ -1382,13 +1454,7 @@ BarWidget {
               anchors.fill: parent
               hoverEnabled: true
               cursorShape: Qt.PointingHandCursor
-              onClicked: {
-                if (parent.isNearbyUnpaired && !root.sheetDemo) {
-                  root.declineAddress(root.sheetDevice.address)
-                } else {
-                  root.dismissSheet()
-                }
-              }
+              onClicked: root.handleSheetSecondaryAction()
             }
           }
 
@@ -1416,13 +1482,7 @@ BarWidget {
             MouseArea {
               anchors.fill: parent
               cursorShape: Qt.PointingHandCursor
-              onClicked: {
-                if (root.sheetDevice && root.sheetDevice.address) {
-                  if (root.sheetDevice.connected) root.disconnectAddress(root.sheetDevice.address)
-                  else root.connectAddress(root.sheetDevice.address, root.sheetDevice.paired)
-                }
-                root.dismissSheet()
-              }
+              onClicked: root.handleSheetPrimaryAction()
             }
           }
         }
